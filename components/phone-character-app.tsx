@@ -16,15 +16,15 @@ import {
   exportCharacterAsJson,
   exportCharacterAsPng,
   loadCharacters,
-  parseCharacterFromJson,
-  parseCharacterFromPng,
+  parseCharacterImportFromJson,
+  parseCharacterImportFromPng,
   saveCharacters,
   loadBackgroundItems,
   saveBackgroundItems,
   type CharacterImportData,
-
-  CHAR_BLOCKED_FIELDS,
+  type CharacterImportExtras,
 } from "@/lib/character-storage";
+import { applyCharacterImportExtras, describeCharacterImportExtras } from "@/lib/character-import-extras";
 import { getCharacterPhoneNumber, setCharacterPhoneNumber } from "@/lib/phone-storage";
 import { phoneFromPersona } from "@/lib/sms-storage";
 import { generateBriefPersonaText, isBriefPersonaStale } from "@/lib/brief-persona";
@@ -751,6 +751,10 @@ function CharListView({
   const [pendingBgType, setPendingBgType] = useState<CanvasBgItem['type'] | null>(null);
   const [ghostPos, setGhostPos] = useState<{ x: number; y: number }>({ x: -9999, y: -9999 });
   const [importError, setImportError] = useState<string | null>(null);
+  // Tavern-card world book / regex extracted at import time. Held aside (never
+  // stored on the Character) and only persisted+bound once the character is
+  // actually placed on the canvas; cancelling placement drops it.
+  const pendingImportExtrasRef = useRef<{ characterId: string; extras: CharacterImportExtras } | null>(null);
   const placementActive = !!(pendingPlacementChar || pendingBgType);
 
   useEffect(() => {
@@ -770,6 +774,7 @@ function CharListView({
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setPendingBgType(null);
+        pendingImportExtrasRef.current = null;
         onClearPendingPlacement();
       }
     }
@@ -794,7 +799,20 @@ function CharListView({
         };
         onUpdateChars([...characters, charWithCoords]);
         onPlacementDone(charWithCoords);
-        onNotice("已放置角色");
+        let notice = "已放置角色";
+        const pendingExtras = pendingImportExtrasRef.current;
+        pendingImportExtrasRef.current = null;
+        if (pendingExtras && pendingExtras.characterId === charWithCoords.id) {
+          try {
+            const applied = applyCharacterImportExtras(charWithCoords.id, pendingExtras.extras);
+            const summary = describeCharacterImportExtras(applied);
+            if (summary) notice = `已放置角色 · ${summary}已绑定`;
+          } catch (err) {
+            console.error("[Character] failed to apply imported world book / regex", err);
+            notice = "已放置角色（世界书/正则绑定失败）";
+          }
+        }
+        onNotice(notice);
       } else if (pendingBgType) {
         const newId = `bg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const newItem: CanvasBgItem = {
@@ -958,19 +976,30 @@ function CharListView({
 
   async function handleImportFile(file: File) {
     const styleIdx = pendingStyleRef.current;
+    // Accepts this app's own cards plus Tavern (SillyTavern) v2/v3 and flat
+    // cards, including their embedded world book and regex scripts. The
+    // extras are stashed until placement completes (see pendingImportExtrasRef).
+    const startPlacement = (data: CharacterImportData, extras: CharacterImportExtras) => {
+      const c = createCharacter(data);
+      c.polaroidStyle = styleIdx;
+      pendingImportExtrasRef.current = (extras.worldBook || extras.regex)
+        ? { characterId: c.id, extras }
+        : null;
+      onStartCharPlacement(c);
+      const summary = describeCharacterImportExtras(extras);
+      onNotice(summary ? `点击画布放置角色 · 含${summary}` : "点击画布放置角色");
+    };
     try {
       if (file.type === "application/json" || file.name.endsWith(".json")) {
         const text = await file.text();
-        const data = parseCharacterFromJson(text);
-        if (!data) return onNotice("解析失败，请检查文件格式");
-        const c = createCharacter(data);
-        c.polaroidStyle = styleIdx;
-        onStartCharPlacement(c);
-        onNotice("点击画布放置角色");
+        const result = parseCharacterImportFromJson(text);
+        if (!result) return onNotice("解析失败，请检查文件格式");
+        startPlacement(result.character, result.extras);
       } else if (file.type === "image/png" || file.name.endsWith(".png")) {
         const buffer = await file.arrayBuffer();
-        const data = parseCharacterFromPng(buffer);
-        if (!data) return onNotice("未在 PNG 中找到角色数据");
+        const result = parseCharacterImportFromPng(buffer);
+        if (!result) return onNotice("未在 PNG 中找到角色数据");
+        const data = result.character;
         let avatar = "";
         try {
           avatar = await fileToDataUrl(file);
@@ -980,19 +1009,12 @@ function CharListView({
         if (!avatar && typeof data.avatar === "string" && data.avatar.trim() !== "") {
           avatar = data.avatar;
         }
-        const c = createCharacter({ ...data, avatar });
-        c.polaroidStyle = styleIdx;
-        onStartCharPlacement(c);
-        onNotice("点击画布放置角色");
+        startPlacement({ ...data, avatar }, result.extras);
       } else {
         onNotice("请选择 .json 或 .png 文件");
       }
-    } catch (e) {
-      if (e instanceof Error && e.message === CHAR_BLOCKED_FIELDS) {
-        setImportError("不支持包含开场白、场景或示例对话的角色卡");
-      } else {
-        onNotice("解析失败，请检查文件格式");
-      }
+    } catch {
+      onNotice("解析失败，请检查文件格式");
     }
   }
 
@@ -1184,6 +1206,7 @@ function CharListView({
           if (placementActive) {
             e.preventDefault();
             setPendingBgType(null);
+            pendingImportExtrasRef.current = null;
             onClearPendingPlacement();
           }
         }}

@@ -2,20 +2,18 @@ import { normalizeCharacterLanguage } from "./character-language";
 import type { Character, CanvasBgItem } from "./character-types";
 import { normalizeTimeZone } from "./character-time";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import type { RegexConfig, RegexRule, WorldBookConfig, WorldBookEntry } from "./settings-types";
 
-/** Thrown when a character card contains fields unsupported by the current schema */
+/**
+ * Legacy sentinel kept for callers that still translate it. Tavern cards with
+ * greetings / scenario / example dialogue are no longer rejected on import;
+ * those fields are simply not mapped onto the Character schema.
+ */
 export const CHAR_BLOCKED_FIELDS = "CHAR_BLOCKED_FIELDS";
 
 const STORAGE_KEY = "ai_phone_characters_v1";
 const BG_ITEMS_STORAGE_KEY = "ai_phone_bg_items_v1";
 export const CHARACTERS_UPDATED_EVENT = "characters-updated";
-const UNSUPPORTED_CHARACTER_IMPORT_FIELDS = [
-  "greeting",
-  "first_mes",
-  "alternate_greetings",
-  "mes_example",
-  "scenario",
-] as const;
 registerKvMigration(STORAGE_KEY);
 registerKvMigration(BG_ITEMS_STORAGE_KEY);
 
@@ -177,11 +175,189 @@ export type CharacterImportData = Omit<
   "id" | "createdAt" | "updatedAt"
 >;
 
-export function parseCharacterFromJson(
-  text: string
-): CharacterImportData | null {
+/**
+ * Side-car data extracted from a Tavern card. Kept OUT of the Character
+ * object: callers persist these via applyCharacterImportExtras() once the
+ * character itself has been created/placed, which also binds them to it.
+ */
+export type CharacterImportExtras = {
+  worldBook?: WorldBookConfig;
+  regex?: RegexConfig;
+  worldBookEntryCount: number;
+  regexRuleCount: number;
+};
+
+export type CharacterImportResult = {
+  character: CharacterImportData;
+  extras: CharacterImportExtras;
+};
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(v: unknown): v is UnknownRecord {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function asString(v: unknown): string {
+  return typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : "";
+}
+
+function asFiniteNumber(v: unknown): number | undefined {
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function generateImportId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+/** Tavern macros in free text: {{char}} is the character, {{user}} is 你. */
+function replaceTavernMacros(text: string, characterName: string): string {
+  return text
+    .replace(/\{\{\s*char\s*\}\}/gi, characterName)
+    .replace(/\{\{\s*user\s*\}\}/gi, "你");
+}
+
+function toKeyList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map((k) => asString(k).trim()).filter(Boolean);
+  if (typeof v === "string") return v.split(",").map((k) => k.trim()).filter(Boolean);
+  return [];
+}
+
+const MAX_IMPORT_WORLDBOOK_ENTRIES = 2000;
+const MAX_IMPORT_REGEX_RULES = 1000;
+
+/**
+ * Convert data.character_book.entries into the app's WorldBookConfig.
+ * The entry model has no secondary-key field, so secondary_keys are merged
+ * into `key` (they become ordinary OR triggers; selective AND logic is lost).
+ * World-book content is kept verbatim so the prompt engine can still
+ * substitute {{char}} / {{user}} with the bound identities.
+ */
+function parseTavernWorldBook(src: UnknownRecord, characterName: string): WorldBookConfig | undefined {
+  const book = isRecord(src.character_book) ? src.character_book : null;
+  if (!book) return undefined;
+  const rawEntries = Array.isArray(book.entries)
+    ? book.entries
+    : isRecord(book.entries)
+      ? Object.values(book.entries)
+      : [];
+  const entries: WorldBookEntry[] = [];
+  for (const raw of rawEntries.slice(0, MAX_IMPORT_WORLDBOOK_ENTRIES)) {
+    if (!isRecord(raw)) continue;
+    const content = asString(raw.content);
+    if (!content.trim()) continue;
+    const ext = isRecord(raw.extensions) ? raw.extensions : {};
+    const keys = Array.from(new Set([
+      ...toKeyList(raw.keys ?? raw.key),
+      ...toKeyList(raw.secondary_keys ?? raw.keysecondary ?? raw.secondaryKeys),
+    ]));
+    const rawPosition = raw.position ?? ext.position;
+    const position: WorldBookEntry["position"] =
+      typeof rawPosition === "string" && rawPosition.trim()
+        ? (/^\d+$/.test(rawPosition.trim()) ? Number(rawPosition.trim()) : rawPosition.trim() as WorldBookEntry["position"])
+        : typeof rawPosition === "number" && Number.isFinite(rawPosition)
+          ? rawPosition
+          : "before_char";
+    entries.push({
+      uid: generateImportId("wb-entry"),
+      key: keys.join(","),
+      content,
+      comment: asString(raw.comment ?? raw.name),
+      use_regex: Boolean(raw.use_regex ?? raw.useRegex ?? raw.isRegex ?? false),
+      disable: Boolean(raw.disable ?? raw.disabled ?? false) || raw.enabled === false,
+      constant: Boolean(raw.constant ?? false),
+      position,
+      depth: asFiniteNumber(raw.depth ?? ext.depth) ?? 0,
+      probability: asFiniteNumber(raw.probability ?? ext.probability) ?? 100,
+      useProbability: Boolean(raw.useProbability ?? ext.useProbability ?? false),
+      role: asFiniteNumber(raw.role ?? ext.role) ?? 0,
+      insertion_order: asFiniteNumber(raw.insertion_order ?? raw.order) ?? 50,
+    });
+  }
+  if (entries.length === 0) return undefined;
+  const now = Date.now();
+  const originalName = asString(book.name).trim();
+  return {
+    id: generateImportId("wb"),
+    name: `${characterName}·世界书`,
+    description: originalName ? `导入自酒馆角色卡世界书「${originalName}」` : "导入自酒馆角色卡",
+    createdAt: now,
+    updatedAt: now,
+    entries,
+  };
+}
+
+/** True when a Tavern findRegex ("/pattern/flags" or a bare pattern) compiles. */
+function isCompilableFindRegex(findRegex: string): boolean {
   try {
-    const obj = JSON.parse(text) as Record<string, unknown>;
+    const slash = findRegex.match(/^\/(.*)\/([a-z]*)$/s);
+    if (slash) new RegExp(slash[1], slash[2].replace(/[^dgimsuvy]/g, ""));
+    else new RegExp(findRegex);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Convert data.extensions.regex_scripts into the app's RegexConfig.
+ * Invalid scripts (missing/uncompilable findRegex) are skipped, never fatal.
+ */
+function parseTavernRegex(src: UnknownRecord, characterName: string): RegexConfig | undefined {
+  const extensions = isRecord(src.extensions) ? src.extensions : null;
+  const rawScripts = extensions && Array.isArray(extensions.regex_scripts)
+    ? extensions.regex_scripts
+    : extensions && Array.isArray(extensions.regexScripts)
+      ? extensions.regexScripts
+      : [];
+  const rules: RegexRule[] = [];
+  for (const raw of rawScripts.slice(0, MAX_IMPORT_REGEX_RULES)) {
+    if (!isRecord(raw)) continue;
+    const findRegex = asString(raw.findRegex ?? raw.regex);
+    if (!findRegex.trim() || !isCompilableFindRegex(findRegex)) continue;
+    const placement = Array.isArray(raw.placement)
+      ? raw.placement.map((p) => asFiniteNumber(p)).filter((p): p is number => p !== undefined)
+      : [];
+    const trimStrings = Array.isArray(raw.trimStrings)
+      ? raw.trimStrings.map((s) => asString(s)).filter(Boolean)
+      : [];
+    rules.push({
+      id: generateImportId("regex-rule"),
+      scriptName: asString(raw.scriptName ?? raw.name).trim() || `未命名规则 ${rules.length + 1}`,
+      findRegex,
+      replaceString: asString(raw.replaceString ?? raw.replace),
+      disabled: Boolean(raw.disabled ?? false),
+      // Tavern scripts normally carry placement (1=用户输入, 2=AI输出);
+      // default to AI output when a card omits it.
+      placement: placement.length > 0 ? placement : [2],
+      trimStrings: trimStrings.length > 0 ? trimStrings : undefined,
+      markdownOnly: raw.markdownOnly === true ? true : undefined,
+      promptOnly: raw.promptOnly === true ? true : undefined,
+      runOnEdit: raw.runOnEdit === true ? true : undefined,
+      substituteRegex: asFiniteNumber(raw.substituteRegex),
+      minDepth: asFiniteNumber(raw.minDepth),
+      maxDepth: asFiniteNumber(raw.maxDepth),
+    });
+  }
+  if (rules.length === 0) return undefined;
+  const now = Date.now();
+  return {
+    id: generateImportId("regex"),
+    name: `${characterName}·正则`,
+    description: "导入自酒馆角色卡",
+    createdAt: now,
+    updatedAt: now,
+    rules,
+  };
+}
+
+export function parseCharacterImportFromJson(
+  text: string
+): CharacterImportResult | null {
+  try {
+    const obj: unknown = JSON.parse(text);
+    if (!isRecord(obj)) return null;
 
     // Helper: validate avatar — only accept data-URLs and http(s) URLs
     function validAvatar(v: unknown): string | null {
@@ -192,13 +368,25 @@ export function parseCharacterFromJson(
       return null;
     }
 
-    const src = (obj.schema === "ai_phone_character" && typeof obj.data === "object" && obj.data !== null)
-      ? obj.data as Record<string, unknown>
+    // Source shapes, in order:
+    //  - this app's export: { schema: "ai_phone_character", ... } (data optional)
+    //  - Tavern v2/v3:      { spec: "chara_card_v2|v3", data: { ... } }
+    //  - flat Tavern / simplified JSON: fields at the top level
+    // first_mes / alternate_greetings / mes_example / scenario / greeting are
+    // accepted and ignored instead of rejecting the whole card.
+    const src: UnknownRecord = isRecord(obj.data) && (
+      obj.schema === "ai_phone_character"
+      || (typeof obj.spec === "string" && obj.spec.startsWith("chara_card"))
+      || "character_book" in obj.data
+      || "first_mes" in obj.data
+      || "description" in obj.data
+      || (typeof obj.data.name === "string" && typeof obj.name !== "string")
+    )
+      ? obj.data
       : obj;
 
-    if (UNSUPPORTED_CHARACTER_IMPORT_FIELDS.some((field) => field in src || field in obj)) {
-      throw new Error(CHAR_BLOCKED_FIELDS);
-    }
+    const name = asString(src.name).trim();
+    if (!name) return null;
 
     const polaroidStyle = typeof src.polaroidStyle === "number" && Number.isFinite(src.polaroidStyle)
       ? Math.max(0, Math.min(4, Math.round(src.polaroidStyle)))
@@ -216,12 +404,19 @@ export function parseCharacterFromJson(
       ? Math.max(1, Math.min(3, src.polaroidImageZoom))
       : undefined;
 
-    return {
-      name: String(src.name ?? ""),
-      persona: String(src.description ?? src.persona ?? ""),
+    const personality = typeof src.personality === "string" && src.personality.trim()
+      ? replaceTavernMacros(src.personality, name)
+      : undefined;
+    const tags = Array.isArray(src.tags)
+      ? src.tags.map((t) => asString(t).trim()).filter(Boolean)
+      : toKeyList(src.tags);
+
+    const character: CharacterImportData = {
+      name,
+      persona: replaceTavernMacros(asString(src.description ?? src.persona), name),
       avatar: validAvatar(src.avatar),
-      personality: typeof src.personality === "string" && src.personality.trim() ? src.personality : undefined,
-      tags: Array.isArray(src.tags) ? src.tags.map(String) : [],
+      personality,
+      tags,
       isSupportingCharacter: typeof src.isSupportingCharacter === 'boolean' ? src.isSupportingCharacter : undefined,
       wechatID: typeof src.wechatID === "string" && src.wechatID.trim() ? src.wechatID.replace(/\D/g, "") : undefined,
       timeZone: normalizeTimeZone(src.timeZone ?? src.timezone ?? src.time_zone),
@@ -229,7 +424,7 @@ export function parseCharacterFromJson(
       communicationLanguage: normalizeCharacterLanguage(src.communicationLanguage),
       languageUsage: typeof src.languageUsage === "string" ? src.languageUsage : undefined,
       chineseProxyInput: typeof src.chineseProxyInput === "boolean" ? src.chineseProxyInput : undefined,
-      userKnowledgeLevels: typeof src.userKnowledgeLevels === "object" && src.userKnowledgeLevels !== null ? Object.fromEntries(Object.entries(src.userKnowledgeLevels).filter(([id,level]) => id && ["stranger","known","familiar","close"].includes(String(level)))) as Character["userKnowledgeLevels"] : undefined,
+      userKnowledgeLevels: isRecord(src.userKnowledgeLevels) ? Object.fromEntries(Object.entries(src.userKnowledgeLevels).filter(([id, level]) => id && ["stranger", "known", "familiar", "close"].includes(String(level)))) as Character["userKnowledgeLevels"] : undefined,
       userRelationship: typeof src.userRelationship === "string" ? src.userRelationship : undefined,
       userRelationshipLocked: src.userRelationshipLocked === true,
       legacyUserRelationshipIdentityId: typeof src.legacyUserRelationshipIdentityId === "string" ? src.legacyUserRelationshipIdentityId : undefined,
@@ -239,10 +434,27 @@ export function parseCharacterFromJson(
       polaroidImageY,
       polaroidImageZoom,
     };
-  } catch (e) {
-    if (e instanceof Error && e.message === CHAR_BLOCKED_FIELDS) throw e;
+
+    const worldBook = parseTavernWorldBook(src, name);
+    const regex = parseTavernRegex(src, name);
+    return {
+      character,
+      extras: {
+        worldBook,
+        regex,
+        worldBookEntryCount: worldBook?.entries.length ?? 0,
+        regexRuleCount: regex?.rules.length ?? 0,
+      },
+    };
+  } catch {
     return null;
   }
+}
+
+export function parseCharacterFromJson(
+  text: string
+): CharacterImportData | null {
+  return parseCharacterImportFromJson(text)?.character ?? null;
 }
 
 // ── PNG import/export ────────────────────────────────
@@ -258,6 +470,7 @@ function readPngTextChunk(u8: Uint8Array, keyword: string): string | null {
 
   while (offset + 12 <= u8.length) {
     const length = dv.getUint32(offset);
+    if (offset + 12 + length > u8.length) break;
     const type = String.fromCharCode(
       u8[offset + 4],
       u8[offset + 5],
@@ -306,20 +519,43 @@ function readPngTextChunk(u8: Uint8Array, keyword: string): string | null {
   return null;
 }
 
+/** Decode a PNG text-chunk payload: base64-encoded JSON, or raw JSON. */
+function decodePngCardPayload(payload: string): string | null {
+  const trimmed = payload.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) return trimmed;
+  try {
+    const binary = atob(trimmed.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function parseCharacterImportFromPng(
+  buffer: ArrayBuffer
+): CharacterImportResult | null {
+  const u8 = new Uint8Array(buffer);
+  // Tavern v3 (ccv3) first, then Tavern v2 (chara), then this app's own
+  // ai_phone_character chunk. A chunk that fails to decode/parse falls
+  // through to the next one instead of failing the whole import.
+  for (const keyword of ["ccv3", "chara", "ai_phone_character"]) {
+    const payload = readPngTextChunk(u8, keyword);
+    if (!payload) continue;
+    const jsonStr = decodePngCardPayload(payload);
+    if (!jsonStr) continue;
+    const result = parseCharacterImportFromJson(jsonStr);
+    if (result) return result;
+  }
+  return null;
+}
+
 export function parseCharacterFromPng(
   buffer: ArrayBuffer
 ): CharacterImportData | null {
-  const u8 = new Uint8Array(buffer);
-  const charaBase64 = readPngTextChunk(u8, "ai_phone_character");
-  if (!charaBase64) return null;
-
-  try {
-    const jsonStr = decodeURIComponent(escape(atob(charaBase64)));
-    return parseCharacterFromJson(jsonStr);
-  } catch (e) {
-    if (e instanceof Error && e.message === CHAR_BLOCKED_FIELDS) throw e;
-    return null;
-  }
+  return parseCharacterImportFromPng(buffer)?.character ?? null;
 }
 
 // ── CRC32 ────────────────────────────────────────────

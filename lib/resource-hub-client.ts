@@ -13,7 +13,8 @@ import {
     type ShareIndexEntry,
     type ShareIndexFolder,
 } from "./resource-hub-types";
-import { createCharacter, loadCharacters, parseCharacterFromJson, parseCharacterFromPng, saveCharacters } from "./character-storage";
+import { createCharacter, loadCharacters, parseCharacterImportFromJson, parseCharacterImportFromPng, saveCharacters } from "./character-storage";
+import { applyCharacterImportExtras, describeCharacterImportExtras } from "./character-import-extras";
 import {
     loadPresets, savePresets, parsePresetFromJson,
     loadWorldBooks, saveWorldBooks, parseWorldBookFromJson,
@@ -483,22 +484,36 @@ export async function importResourceHubFile(
         }
         case "character": {
             let avatar = "";
-            let data;
+            let result;
             if (lower.endsWith(".png")) {
                 const buffer = await fetchResourceHubBinary(source, path);
-                data = translateParseError(() => parseCharacterFromPng(buffer));
+                result = translateParseError(() => parseCharacterImportFromPng(buffer));
                 // PNG 角色卡的画就是这张图本身，导出时 avatar 被有意写成 "none"，
                 // 不把图片补回去，导进来的角色就是个空白头像。
                 avatar = bytesToPngDataUrl(buffer);
             } else {
                 const charText = await fetchResourceHubText(source, path);
-                data = translateParseError(() => parseCharacterFromJson(charText));
+                result = translateParseError(() => parseCharacterImportFromJson(charText));
             }
-            if (!data) throw new Error("角色卡解析失败");
+            if (!result) throw new Error("角色卡解析失败");
+            const data = result.character;
             if (!avatar && typeof data.avatar === "string" && data.avatar.trim()) avatar = data.avatar;
             const character = createCharacter(avatar ? { ...data, avatar } : data);
             saveCharacters([character, ...loadCharacters()]);
-            return `角色「${character.name}」已加入角色库`;
+            // Tavern cards may carry a world book / regex scripts: persist and
+            // bind them to the new character (extras never ride on Character).
+            let extrasSummary = "";
+            try {
+                extrasSummary = describeCharacterImportExtras(
+                    applyCharacterImportExtras(character.id, result.extras),
+                );
+            } catch (err) {
+                console.error("[ResourceHub] failed to apply imported world book / regex", err);
+                extrasSummary = "世界书/正则绑定失败";
+            }
+            return extrasSummary
+                ? `角色「${character.name}」已加入角色库 · ${extrasSummary}`
+                : `角色「${character.name}」已加入角色库`;
         }
         case "chat_session_css": {
             const contactId = options?.contactId;
