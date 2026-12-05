@@ -1850,7 +1850,8 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
 function QuoteBubble({ msg, quotedSenderName, displayContent, defaultTranslationExpanded = false, inlineKktMeta }: { msg: ChatMessage; quotedSenderName?: string; displayContent?: string; defaultTranslationExpanded?: boolean; inlineKktMeta?: ReactNode }) {
     const d = msg.mediaData;
     // Old saved quotes may still include "original | translation".
-    const originalPreview = d?.quotePreview
+    const quotedMessage=d?.quoteMessageId?loadChatMessages(msg.sessionId).find(m=>m.id===d.quoteMessageId):undefined;
+    const originalPreview = quotedMessage?.mediaType === "image" ? "[图片]" : d?.quotePreview
         ? (splitBilingualText(d.quotePreview)?.original || d.quotePreview.split(/\s+\|\s+/)[0])
         : "";
     return (
@@ -1887,6 +1888,8 @@ export function MediaDetailModal({ msg, characterId, userName, groupSize, onAcce
 
     const isFromUser = msg.role === "user";
     const senderDisplay = isFromUser ? userName : (d?.senderName || msg.senderName || "对方");
+    const senderId = msg.senderCharacterId || (groupSize == null ? characterId : undefined);
+    const senderUiName = isFromUser ? userName : senderId ? chatContactDisplayName(senderId) : chatPokeDisplayName(senderDisplay, userName);
 
     // ── Red packet state ──
     const claimedBy = d?.claimedBy || [];
@@ -2030,7 +2033,8 @@ export function MediaDetailModal({ msg, characterId, userName, groupSize, onAcce
                     <div className="media-modal-label">
                         {isRedPacket ? (d?.label || "恭喜发财，大吉大利") : isTransfer ? (d?.label || "转账") : "代付请求"}
                     </div>
-                    <div className="media-modal-sub">来自 {senderDisplay}</div>
+                    <div className="media-modal-sub">来自 {senderUiName}</div>
+                    {senderDisplay && senderDisplay !== senderUiName && <div className="media-modal-sub">{senderDisplay}</div>}
                     {isTransfer && d?.recipientName && (
                         <div className="media-modal-sub">转给 {d.recipientName}</div>
                     )}
@@ -2711,4 +2715,4 @@ function VoiceMessageBubble({ msg, characterId, onUpdate, defaultTranslationExpa
 
 function CitySharePhoto({reference}:{reference:string}){const [url,setUrl]=useState(reference.startsWith('asset://')?'':reference);useEffect(()=>{let live=true;if(reference.startsWith('asset://'))void import('@/lib/chat-asset-storage').then(m=>m.getChatImageFromIndexedDB(reference.slice(8))).then(v=>{if(live)setUrl(v||'');});return()=>{live=false;};},[reference]);return url?<img src={url} alt="分享日记的配图"/>:null;}
 
-function UnifiedChatImage({msg,onUpdate,characterId}:{msg:ChatMessage;onUpdate?: (m:ChatMessage)=>void;characterId?:string}){return <TextImage className="chat-photo-card" appId="chat" contentId={msg.id} prompt={msg.mediaData?.label||''} characterId={msg.role==='assistant' ? (msg.senderCharacterId || characterId) : characterId} natural initialRef={msg.mediaUrl} onApply={(ref,prompt)=>{const updated=updateChatMessage(msg.id,{mediaType:'image',mediaUrl:ref,mediaData:{...msg.mediaData,label:prompt,imageSource:ref?'generated':undefined,photoLibraryId:undefined,imageGenerationStatus:ref?'generated':'text'}});if(updated){onUpdate?.(updated);window.dispatchEvent(new CustomEvent('chat-messages-updated',{detail:{sessionId:updated.sessionId,message:updated}}));}}}/>;}
+function UnifiedChatImage({msg,onUpdate,characterId}:{msg:ChatMessage;onUpdate?: (m:ChatMessage)=>void;characterId?:string}){return <TextImage userOwned={msg.role==='user'} className="chat-photo-card" appId="chat" contentId={msg.id} prompt={msg.mediaData?.label||''} characterId={msg.role==='assistant' ? (msg.senderCharacterId || characterId) : characterId} natural initialRef={msg.mediaUrl} onApply={(ref,prompt)=>{const updated=updateChatMessage(msg.id,{mediaType:'image',mediaUrl:ref,mediaData:{...msg.mediaData,label:prompt,imageSource:ref?'generated':undefined,photoLibraryId:undefined,imageGenerationStatus:ref?'generated':'text'}});if(updated){onUpdate?.(updated);window.dispatchEvent(new CustomEvent('chat-messages-updated',{detail:{sessionId:updated.sessionId,message:updated}}));}}}/>;}
