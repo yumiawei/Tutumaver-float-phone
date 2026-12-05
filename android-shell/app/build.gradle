@@ -16,8 +16,8 @@ android {
         applicationId "app.floatphone.xiaolongbao"
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName "1.0.1"
+        versionCode 3
+        versionName "1.0.2"
         buildConfigField "String", "SITE_URL", "\"${siteUrl}\""
     }
 
@@ -52,4 +52,26 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'androidx.activity:activity-ktx:1.9.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
+
+// Hello Kitty 图标：PNG 以 base64 文本入仓（连接器只能推文本），构建时解码为 drawable 资源
+def kittyResDir = layout.buildDirectory.dir('generated/kitty-res').get().asFile
+tasks.register('generateKittyIcon') {
+    inputs.file(file('icon/kitty-icon.png.b64'))
+    outputs.dir(kittyResDir)
+    doLast {
+        def out = new File(kittyResDir, 'drawable-nodpi/kitty_foreground.png')
+        out.parentFile.mkdirs()
+        out.bytes = file('icon/kitty-icon.png.b64').text.replaceAll('\\s', '').decodeBase64()
+    }
+}
+android {
+    sourceSets {
+        main {
+            res.srcDir(kittyResDir)
+        }
+    }
+}
+tasks.named('preBuild') {
+    dependsOn('generateKittyIcon')
 }
