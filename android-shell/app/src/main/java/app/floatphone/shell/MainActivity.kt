@@ -31,7 +31,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 
 /**
  * Float 小手机安卓壳：全屏 WebView 直接加载线上站点。
- * 网页每次部署即时生效，本壳只负责原生能力（推送长连接、文件上下行、外链）。
+ * 网页每次部署即时生效，本壳只负责原生能力（文件上下行、外链）。
  */
 class MainActivity : AppCompatActivity() {
 
@@ -54,11 +54,6 @@ class MainActivity : AppCompatActivity() {
         callback.onReceiveValue(if (data != null) arrayOf(data) else emptyArray())
     }
 
-    private val notifPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) PushService.start(this)
-    }
 
     // 网页侧 getUserMedia（通话按住说话、语音条录音、视频通话摄像头）触发的
     // WebView 权限请求：先要系统运行时权限，拿到后再转授给页面。
@@ -184,7 +179,6 @@ class MainActivity : AppCompatActivity() {
 
         // 冷启动带深链（如来电接听）直接加载目标；否则加载首页
         webView.loadUrl(consumeOpenUrl(intent) ?: SITE_URL)
-        ensurePushService()
     }
 
     /** 沉浸式全屏：隐藏状态栏与导航栏，边缘滑动时短暂显示。 */
@@ -217,16 +211,6 @@ class MainActivity : AppCompatActivity() {
         return target.takeIf { it.startsWith(SITE_URL) }
     }
 
-    private fun ensurePushService() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            PushService.start(this)
-        }
-    }
 
     override fun onDestroy() {
         CookieManager.getInstance().flush()
